@@ -57,6 +57,9 @@ class CodexUsage:
     primary: Window = field(default_factory=Window)
     secondary: Window = field(default_factory=Window)
     primary_window_min: int | None = None
+    # 회사(business) 요금제: 5H·주간 대신 워크스페이스 크레딧 한도(월 단위)만 준다
+    monthly: Window = field(default_factory=Window)
+    monthly_start: datetime | None = None
     credits: str | None = None
     updated: datetime | None = None
 
@@ -269,7 +272,27 @@ def codex_usage(now: datetime | None = None) -> CodexUsage:
     return c
 
 
+# Codex 한도 조회 간격: 대시보드는 30초마다 갱신하지만, 외부 API 호출은 이 간격으로만 한다
+# (config.json "codex": {"poll_sec": 300}). 사이에는 마지막으로 받은 값을 그대로 쓴다.
+CODEX_POLL_SEC = int((config.CFG.get("codex") or {}).get("poll_sec", 300))
+_codex_cache: tuple[float, CodexUsage | None] = (0.0, None)
+
+
 def codex_live() -> CodexUsage | None:
+    """codex_live_fetch 를 CODEX_POLL_SEC 마다 한 번만 부른다. 실패하면 마지막으로 받은 값을 쓴다."""
+    global _codex_cache
+    at, last = _codex_cache
+    if last is not None and time.time() - at < CODEX_POLL_SEC:
+        return last
+    fresh = codex_live_fetch()
+    if fresh is not None:
+        _codex_cache = (time.time(), fresh)
+        return fresh
+    _codex_cache = (time.time(), last)  # 실패해도 다음 시도는 간격 뒤에
+    return last
+
+
+def codex_live_fetch() -> CodexUsage | None:
     """ChatGPT 백엔드에서 Codex 한도를 실시간 조회 (Codex CLI 의 /status 와 같은 출처).
 
     ~/.codex/auth.json 의 토큰을 사용한다. 실패하면 None (호출 측에서 로그 값으로 대체).
@@ -309,6 +332,13 @@ def codex_live() -> CodexUsage | None:
     c = CodexUsage()
     c.primary, c.primary_window_min = win(rl.get("primary_window"))
     c.secondary, _ = win(rl.get("secondary_window"))
+    il = (d.get("spend_control") or {}).get("individual_limit") or {}
+    if not rl and il.get("used_percent") is not None and il.get("reset_at"):
+        reset = datetime.fromtimestamp(il["reset_at"], timezone.utc)
+        c.monthly = Window(float(il["used_percent"]), reset)
+        # 창 시작 = 리셋 한 달 전 (페이스 계산용)
+        y, m = (reset.year, reset.month - 1) if reset.month > 1 else (reset.year - 1, 12)
+        c.monthly_start = reset.replace(year=y, month=m, day=min(reset.day, 28))
     c.updated = datetime.now(timezone.utc)
     credits = d.get("credits") or {}
     c.credits = "무제한" if credits.get("unlimited") else credits.get("balance")

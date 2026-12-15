@@ -262,9 +262,11 @@ def _merge_osc(items: list[dict]) -> list[dict]:
     return items
 
 
-def state(hosts: list[str | None]) -> StudioState:
+def state(hosts: list[str | None], skip_bundles: tuple[str, ...] = ()) -> StudioState:
+    # skip_bundles: 다른 출처가 이미 보여주는 앱(예. Herdr)의 세션은 빼서 두 번 나오지 않게 한다 (agent_source "both")
     global _sessions
-    items = [d for h in hosts for d in _scan(h)]
+    items = [d for h in hosts for d in _scan(h)
+             if d.get("bundle") not in skip_bundles and not ("dev.herdr.app" in skip_bundles and d.get("herdr_terminal"))]
     if None in hosts:
         items += _herdr_sessions(items)
         items = _merge_osc(items)
@@ -275,7 +277,7 @@ def state(hosts: list[str | None]) -> StudioState:
         name = d.get("project") or "?"
         if not local:
             name = f"{name} · {d.get('host', d['_ssh'])}"
-        ws = groups.setdefault(name, Workspace(name, space_id=None))
+        ws = groups.setdefault(name, Workspace(name, space_id=None, source="hooks"))
         term = f"{d.get('_ssh') or 'local'}:{d['id']}"
         sessions[term] = d
         ws.add(term, d.get("agent"), d.get("status"), bool(d.get("top", True)),

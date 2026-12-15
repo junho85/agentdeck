@@ -23,6 +23,7 @@ from agent_status import AGENT_CODES
 from config import AGENT_SOURCE, HOOK_HOSTS, STUDIO_ENABLED, STUDIO_HOST, TOWER_MAIN_TAB as _TAB, TOWER_SPACE as _SPACE
 
 HOST = STUDIO_HOST  # Herdr 에이전트가 도는 컴퓨터 (config.json studio.host)
+LOCAL = HOST in ("local", "localhost")  # 이 맥의 Herdr: 스페이스 machine 이 null, SSH 안 씀
 HERDR_APP = platform_compat.herdr_app()
 HC = platform_compat.herdr_core()
 REMOTE_CMD = "export PATH=$HOME/.local/bin:/opt/homebrew/bin:$PATH; herdr-core ls --json"
@@ -63,6 +64,7 @@ class Workspace:
     tab_names: dict[str, str] = field(default_factory=dict)  # 탭 id -> 이름
     members: list[Member] = field(default_factory=list)
     alert_tokens: dict[str, str] = field(default_factory=dict)  # terminal -> opaque provider version
+    source: str = "herdr"  # "herdr" | "hooks" (agent_source "both" 에서 칸마다 이동 방식을 고른다)
 
     def state_of(self, term: str) -> str:
         """확인(ack) 반영된 표시 상태: attention / done / working / idle."""
@@ -144,7 +146,7 @@ def _from_app() -> StudioState | None:
             for sid in (t.get("sub_agents") or [])}
     groups = []
     for s in spaces:
-        if s.get("machine") != HOST:  # studio.host 머신의 스페이스만
+        if s.get("machine") != (None if LOCAL else HOST):  # studio.host 머신의 스페이스만 (local 이면 이 맥)
             continue
         ws = Workspace(s.get("name") or "?", space_id=s.get("id"))
         for tab in s.get("tabs", []):
@@ -177,13 +179,21 @@ def _from_ssh() -> StudioState:
 
 
 def studio_state() -> StudioState:
+    if AGENT_SOURCE == "both":  # Herdr + 훅(Herdr 밖: Claude 데스크톱 Code 탭, Orca, VS Code 등)
+        import hook_agents
+
+        hr = _from_app() if STUDIO_ENABLED else None
+        hk = hook_agents.state(HOOK_HOSTS, skip_bundles=("dev.herdr.app",) if hr else ())
+        if not hr:
+            return hk
+        return StudioState(hr.online or hk.online, hr.workspaces + hk.workspaces, "both")
     if AGENT_SOURCE == "hooks":  # IDE·터미널 상관없이 훅으로 모은 세션
         import hook_agents
 
         return hook_agents.state(HOOK_HOSTS)
     if not STUDIO_ENABLED:
         return StudioState(False, [], "disabled")
-    return _from_app() or _from_ssh()
+    return _from_app() or (StudioState(False, [], "app") if LOCAL else _from_ssh())
 
 
 def alert_keys(ws: Workspace) -> set[tuple[str, str]]:
@@ -308,7 +318,7 @@ class TowerMeta:
 def tower_meta(ttl: float = 60.0) -> TowerMeta:
     """총괄 pane 이름(ovis.pane 라벨)과 pane 별 하위 에이전트. ttl 초 동안 캐시."""
     global _meta_cache
-    if not STUDIO_ENABLED:
+    if not STUDIO_ENABLED or LOCAL:
         return TowerMeta({}, {})
     import time as _t
 
@@ -383,7 +393,7 @@ def focus(ws: Workspace, step: int = 0) -> bool:
     step 0: 우선 대상 에이전트(결정 필요 > 완료 > 작업 중), 없으면 스페이스
     step n: 같은 칸을 n 번 더 누름 → 스페이스의 탭을 순서대로 순환
     """
-    if AGENT_SOURCE == "hooks":
+    if AGENT_SOURCE == "hooks" or ws.source == "hooks":
         import hook_agents
 
         return hook_agents.focus(ws, step)

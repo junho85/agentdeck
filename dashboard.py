@@ -15,12 +15,17 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
+import subprocess
+
+import clock
+import favorites
 from clock import render_clock, render_market, render_message, render_timer, render_worktree_summary
 from d200 import SMALL_BACKGROUND, Button, InputEvent
 from drivers import open_deck
 from machines import MachineStat, machine_stats
 from pages import (LLM, Limit, color_for, nav, nav_device, nav_worktrees, page_device, page_grid, page_machines,
-                   page_pomodoro, page_market, page_studio, page_summary, page_worktrees, pct)
+                   page_pomodoro, page_market, page_studio, page_summary, page_worktrees, pct, used,
+                   used_pct)
 import market
 from aquarium import Aquarium
 from games import Games
@@ -47,7 +52,7 @@ from remote_agy import HOST as AGY_HOST
 from remote_agy import agy_quota
 import remote_agy
 from remote_herdr import (TOWER_SPACE, StudioState, TowerMeta, Workspace, alert_keys, alert_keys_for_terms, apply_ack,
-                          focus, studio_state, tower_meta, tower_split, unzoom_pane, zoom_pane)
+                          focus, focus_terminal, studio_state, tower_meta, tower_split, unzoom_pane, zoom_pane)
 from usage import claude_usage, codex_live, codex_usage
 
 REFRESH_SEC = 30
@@ -116,6 +121,10 @@ def collect_llms(pool: ThreadPoolExecutor) -> list[LLM]:
     codex = LLM("CODEX", "#10a37f", week=lim(xu.primary.used_percent, xu.primary.resets_at, WEEK))
     if xu.secondary.used_percent is not None:
         codex.five = lim(xu.secondary.used_percent, xu.secondary.resets_at, W5)
+    if xu.primary.used_percent is None and xu.monthly.used_percent is not None:  # 회사(business) 요금제
+        month = xu.monthly.resets_at - xu.monthly_start if xu.monthly_start else timedelta(days=30)
+        codex.week = lim(xu.monthly.used_percent, xu.monthly.resets_at, month)
+        codex.week_label = "월간"
     out = [claude]
     if Path(f"{Path.home()}/.codex").exists():  # Codex 를 한 번도 안 쓴 맥이면 칸을 빼고 앞으로 당긴다
         out.append(codex)
@@ -139,8 +148,8 @@ def collect_llms(pool: ThreadPoolExecutor) -> list[LLM]:
         other_label = _agy_label(other.group)
         rows = [("5H", five.remaining if five else None),
                 (_agy_label(week.group), week.remaining), (other_label, other.remaining)]
-        agy.bars = [(label, remaining, color_for(remaining), pct(remaining)) for label, remaining in rows]
-        agy.week_note = f"{other_label} {pct(other.remaining)}"
+        agy.bars = [(label, used(remaining), color_for(remaining), pct(used(remaining))) for label, remaining in rows]
+        agy.week_note = f"{other_label} {used_pct(other.remaining)}"
 
     if five:
         agy.five = Limit(five.remaining, five.reset, W5)
@@ -186,6 +195,7 @@ class Dashboard:
         self.machines_at = 0.0
         self._studio_lock = threading.RLock()
         self.raw_studio = StudioState(False, [])  # Herdr 원본 상태
+        self.favs: list = []  # 업무 처리대 즐겨찾기 에이전트 (작업 현황 앞자리에 고정)
         self.acked: set[tuple[str, str]] = set()  # 눌러서 확인한 알림 (터미널, 상태)
         self.seen_busy = False  # ack_seen 이 도는 중 (겹쳐 돌지 않게)
         self.last_focus: tuple[str, int, float] = ("", 0, 0.0)  # (스페이스 이름, 누른 횟수, 시각)
@@ -339,6 +349,10 @@ class Dashboard:
             self.render()
             if self.page == 6:
                 self.pool.submit(self.refresh_market)
+        elif self.page == 3 and ev.index == 14 and clock.SPLIT_KEYS and clock.AGENTS_LAUNCHER.get("open"):
+            subprocess.Popen(["open", "-a", clock.AGENTS_LAUNCHER["open"]])  # 오른쪽 아래 끝: 앱 실행
+        elif self.page == 3 and ev.index == 13 and clock.SPLIT_KEYS and clock.AGENTS_LAUNCHER.get("open"):
+            pass  # 왼쪽 시각 칸: 동작 없음
         elif self.page == 3 and ev.index >= 13:  # 작업 현황의 넓은 칸 = 워크트리 버튼
             self.page = WT_PAGE
             self.render()
@@ -805,7 +819,7 @@ class Dashboard:
     def studio_row(self) -> list[Workspace]:
         """가운데 줄 5칸: 결정 > 완료 > 작업 중 > 창 순서. 최근 누른 뒤 30초 동안은 위치 고정."""
         others = [w for w in self.studio.workspaces if w.name != TOWER_SPACE]
-        size = 5 if any(w.name == TOWER_SPACE for w in self.studio.workspaces) else 10
+        size = 5 if any(w.name == TOWER_SPACE for w in self.studio.workspaces) else 10 - len(self.favs)
         if time.time() < self.row_lock_until and self.row_names:
             by_name = {w.name: w for w in others}
             row = [by_name[n] for n in self.row_names if n in by_name]
@@ -816,6 +830,15 @@ class Dashboard:
         return row
 
     def on_studio_press(self, idx: int) -> None:
+        if idx < len(self.favs):  # 업무 처리대 즐겨찾기: 그 터미널로 이동
+            self.pool.submit(focus_terminal, self.favs[idx].terminal)
+            return
+        idx -= len(self.favs)
+        if self.favs:
+            row = self.studio_row()
+            if idx < len(row):
+                self.focus_ws(row[idx])
+            return
         tower = next((w for w in self.studio.workspaces if w.name == TOWER_SPACE), None)
         if not tower:  # 리드 스페이스 없음(훅 방식): 10칸 모두 프로젝트
             row = self.studio_row()
@@ -968,7 +991,7 @@ class Dashboard:
             elif self.page == 2:
                 body = page_grid(self.llms, now, [(n, c, d) for k, n, c in WEB_CREDITS if (d := web_credits.load(k))])
             elif self.page == 3:
-                body = page_studio(self.studio, self.blink_on, self.studio_row(), self.tower_meta)
+                body = page_studio(self.studio, self.blink_on, self.studio_row(), self.tower_meta, self.favs)
             elif self.page == 4:
                 dry = {n: dryrun_info(h) for n, h in MOLE_HOSTS.items()}
                 body = page_machines(self.machines, now, self.mole, dry)
@@ -991,6 +1014,8 @@ class Dashboard:
                 elif self.page == 6:
                     small = render_market(self.market_idx or market.indices(), self.market_breadth,
                                           market.VIEW_LABEL[market.VIEWS[self.market_view]])
+                elif self.page == 3 and clock.SPLIT_KEYS and clock.AGENTS_LAUNCHER.get("open"):
+                    small = clock.render_agents_wide()  # 왼쪽 시각 + 오른쪽 끝 앱 실행 버튼
                 elif self.page == 3:  # 시계 대신 워크트리 요약 (누르면 워크트리 페이지)
                     small = render_worktree_summary(self.wts)
                 elif self.page == DEV_PAGE:
@@ -1063,10 +1088,12 @@ class Dashboard:
                 self.pool.submit(self.refresh_device)
             elif time.time() - self.mole_at >= MACHINE_POLL_SEC:
                 self.pool.submit(self.refresh_mole)
+            f_favs = self.pool.submit(favorites.load)
             self.poll_studio(start=True)
             f_meta = self.pool.submit(tower_meta)  # 60초 캐시
             self.llms = collect_llms(self.pool)
             self.poll_studio(start=False)
+            self.favs = f_favs.result()
             self.tower_meta = f_meta.result()
         except Exception as e:  # 수집 실패해도 데몬은 계속
             print(f"{datetime.now():%H:%M:%S} fetch error: {e}", flush=True)
@@ -1086,6 +1113,10 @@ class Dashboard:
                 if self.fetch_now.wait(1) or self.stop.is_set() or self.deck.disconnected.is_set():
                     break
                 dirty = self.poll_studio(start=sec % STUDIO_POLL_SEC == STUDIO_POLL_SEC - 1)
+                if sec % STUDIO_POLL_SEC == STUDIO_POLL_SEC - 1:  # 업무 처리대 즐겨찾기
+                    favs = favorites.load()
+                    if favs != self.favs:
+                        self.favs, dirty = favs, True
                 # 깜빡이는 칸이 있을 때만: 그 세션 탭을 보고 있으면 확인 처리 (백그라운드, 화면 갱신을 막지 않게)
                 if SEEN_ACK and sec % SEEN_POLL_SEC == 0:
                     with self._studio_lock:
@@ -1100,7 +1131,8 @@ class Dashboard:
                 if self.page == PRES_PAGE and (self.pres.active() or self.pres.msg):
                     dirty = True  # 발표 타이머·녹음 시간 매초 갱신
                 if (self.page == 5 and self.pomo.state == "done") or \
-                        ((self.studio.attention or self.studio.done) and self.page in (1, 3)):
+                        ((self.studio.attention or self.studio.done) and self.page in (1, 3)) or \
+                        (self.page == 3 and any(f.kind in ("attention", "done") for f in self.favs)):
                     self.blink_on, dirty = not self.blink_on, True
                 elif self.blink_on:
                     self.blink_on, dirty = False, True

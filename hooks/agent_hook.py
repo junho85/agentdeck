@@ -214,6 +214,32 @@ def _replace(tmp: str, path: str) -> None:
         pass
 
 
+def _host_app(pid: int) -> str:
+    """환경변수에 실행 앱이 없을 때: 조상 프로세스 중 launchd 에 가장 가까운 .app 의 번들 id.
+    (Claude 데스크톱 Code 탭처럼 __CFBundleIdentifier 를 물려주지 않는 경우)"""
+    import plistlib
+
+    found, cur = "", pid
+    for _ in range(16):
+        if cur <= 1:
+            break
+        comm = _ps(cur, "comm")
+        i = comm.find(".app/")
+        if i > 0:
+            found = comm[:i + 4]
+        try:
+            cur = int(_ps(cur, "ppid") or 0)
+        except ValueError:
+            break
+    if not found:
+        return ""
+    try:
+        with open(os.path.join(found, "Contents", "Info.plist"), "rb") as fp:
+            return plistlib.load(fp).get("CFBundleIdentifier", "")
+    except Exception:
+        return ""
+
+
 def _base(agent: str, session: str, cwd: str) -> dict:
     if IS_WINDOWS:
         return _base_windows(agent, session, cwd)
@@ -225,6 +251,9 @@ def _base(agent: str, session: str, cwd: str) -> dict:
         # Rex shells are children of its server helper, so macOS does not
         # always propagate the GUI app's bundle identifier into the shell.
         bundle = "com.superlogical.rex"
+    herdr = os.environ.get("HC_TERMINAL_ID", "")  # Herdr 안에서 도는 세션
+    if not bundle:  # Claude 데스크톱 Code 탭처럼 실행 앱을 물려주지 않는 경우
+        bundle = "dev.herdr.app" if herdr else _host_app(ppid)
     return {
         "id": f"{agent}-{session}",
         "agent": agent,
@@ -235,7 +264,7 @@ def _base(agent: str, session: str, cwd: str) -> dict:
         "pid": ppid,
         "tty": _ps(ppid, "tty"),
         "term_program": term_program,
-        "bundle": bundle,  # 실행 앱 (VS Code, Cursor, iTerm, Rex…)
+        "bundle": bundle,  # 실행 앱 (VS Code, Cursor, iTerm, Rex, Claude 데스크톱…)
         "herdr_terminal": os.environ.get("HC_TERMINAL_ID", ""),  # Herdr 안에서 돌면 그 터미널 주소 (t7)
         "rex_block": os.environ.get("REX_BLOCK", ""),  # Rex: 변하지 않는 terminal block id
         "rex_server": os.environ.get("REX_SERVER", ""),

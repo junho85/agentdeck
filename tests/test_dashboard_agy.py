@@ -5,6 +5,13 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import unittest
+
+
+class pytest_approx(float):
+    """1 - remaining 의 부동소수 오차를 허용하는 비교."""
+    def __eq__(self, other):
+        return abs(float(self) - float(other)) < 1e-9
+    __hash__ = float.__hash__
 from unittest.mock import patch
 
 import remote_agy
@@ -45,7 +52,7 @@ class DashboardQuotaTests(unittest.TestCase):
         self.assertEqual(agy.week.remaining, .75)
         self.assertEqual(agy.week.reset.isoformat(), "2030-01-07T12:00:00+00:00")
         grid = self.pages.page_grid(llms, datetime(2030, 1, 1, tzinfo=timezone.utc))
-        self.assertEqual((grid[2].title, grid[7].title), ("0%", "75%"))
+        self.assertEqual((grid[2].title, grid[7].title), ("100% 사용", "25% 사용"))
 
     def test_exhausted_quota_remains_zero_in_summary_and_grid(self):
         payload = {"status": "SUCCESS", "command": {"data": {"groups": [
@@ -54,9 +61,9 @@ class DashboardQuotaTests(unittest.TestCase):
                 {"window": "weekly", "remaining_fraction": .75}]}]}}}
         llms = self.collect(remote_agy.parse_quota(payload))
         grid = self.pages.page_grid(llms, datetime.now(timezone.utc))
-        self.assertEqual(grid[2].title, "0%")
-        self.assertEqual(grid[2].ratio, 0)
-        self.assertEqual(self.pages.llm_tile(llms[2]).title, "0%")
+        self.assertEqual(grid[2].title, "100% 사용")
+        self.assertEqual(grid[2].ratio, 1)  # 게이지는 쓴 만큼 찬다
+        self.assertEqual(self.pages.llm_tile(llms[2]).title, "100% 사용")
 
     def test_unavailable_quota_displays_placeholder_instead_of_zero(self):
         llms = self.collect(None)
@@ -100,9 +107,9 @@ class DashboardQuotaTests(unittest.TestCase):
         agy = llms[2]
         self.assertEqual((agy.week.remaining, agy.five.remaining), (.83, .86))
         self.assertEqual(agy.bars, [
-            ("5H", .86, self.pages.GREEN, "86%"),
-            ("GEM", .83, self.pages.GREEN, "83%"),
-            ("3P", 0, self.pages.RED, "0%"),
+            ("5H", pytest_approx(.14), self.pages.GREEN, "14%"),
+            ("GEM", pytest_approx(.17), self.pages.GREEN, "17%"),
+            ("3P", 1, self.pages.RED, "100%"),
         ])
         tile = self.pages.llm_tile(agy, now)
         self.assertEqual((tile.title, tile.bars), ("", agy.bars))
@@ -111,11 +118,11 @@ class DashboardQuotaTests(unittest.TestCase):
             icon.verify()
 
         week = self.pages.page_grid(llms, now)[7]
-        self.assertEqual((week.header, week.title), ("AGY 주간", "83%"))
-        self.assertIn("3P 0%", week.sub)
+        self.assertEqual((week.header, week.title), ("AGY 주간", "17% 사용"))
+        self.assertIn("3P 100% 사용", week.sub)
         recommendation = self.pages.page_summary(llms, StudioState(False, []), now)[3]
         self.assertEqual((recommendation.header, recommendation.title, recommendation.sub),
-                         ("지금 쓰기 좋은", "AGY", "여유 83%"))
+                         ("지금 쓰기 좋은", "AGY", "17% 사용"))
 
     def test_gemini_wins_tie_and_uses_tightest_fallbacks(self):
         buckets = [
@@ -128,4 +135,4 @@ class DashboardQuotaTests(unittest.TestCase):
         agy = self.collect(buckets)[2]
         self.assertEqual((agy.week.remaining, agy.five.remaining), (.83, .3))
         self.assertEqual([bar[0] for bar in agy.bars], ["5H", "GEM", "3P"])
-        self.assertEqual(agy.week_note, "3P 20%")
+        self.assertEqual(agy.week_note, "3P 80% 사용")

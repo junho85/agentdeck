@@ -192,6 +192,64 @@ class Button:
     image: bytes | None = None  # 미리 그린 196x196 PNG (어항 등). 있으면 그대로 보낸다  # 헤더가 사용자 데이터(종목·프로젝트·pane 이름)면 번역하지 않음
     fill: float | None = None  # 0~1: 아래에서부터 칸을 채우는 비율 (타이머)
     fill_color: str = "#f7768e"
+    wrap_title: bool = False  # 제목을 최대 두 줄로 나눠 크게 (작업 이름처럼 긴 글). 이때 header 는 쓰지 않는다
+    raw_title: bool = False  # 제목이 사용자 데이터(스페이스, 프로젝트 이름)면 번역하지 않음
+
+
+def _wrap_lines(d: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, max_w: int,
+                break_words: bool = False) -> list[str] | None:
+    """띄어쓰기 단위로 max_w 안에 채워 줄을 나눈다.
+    break_words 가 False 면 한 단어가 한 줄보다 길 때 None (이 크기로는 안 됨), True 면 글자 단위로 자른다."""
+    lines: list[str] = []
+    cur = ""
+    for word in text.split():
+        cand = f"{cur} {word}" if cur else word
+        if d.textlength(cand, font=font) <= max_w:
+            cur = cand
+            continue
+        if cur:
+            lines.append(cur)
+        cur = ""
+        if d.textlength(word, font=font) <= max_w:
+            cur = word
+            continue
+        if not break_words:
+            return None
+        for ch in word:
+            if d.textlength(cur + ch, font=font) > max_w and cur:
+                lines.append(cur)
+                cur = ""
+            cur += ch
+    if cur:
+        lines.append(cur)
+    return lines or [text]
+
+
+MIN_WRAP_SIZE = 26  # 이보다 작으면 72px 키에서 못 읽는다 (196px 기준). 넘치면 줄여서 … 로 끝낸다
+
+
+def _wrap_fit(d: ImageDraw.ImageDraw, text: str, max_w: int, max_h: int,
+              size: int = 46, max_lines: int = 3) -> tuple[ImageFont.FreeTypeFont, list[str]]:
+    """단어를 자르지 않고 max_lines 줄 안에 max_w x max_h 로 들어가는 가장 큰 글자와 줄들.
+    MIN_WRAP_SIZE 에서도 안 되면 그 크기로 글자 단위로 나누고 마지막 줄을 … 로 줄인다."""
+    while size >= MIN_WRAP_SIZE:
+        f = ImageFont.truetype(FONT_PATH, size)
+        lines = _wrap_lines(d, text, f, max_w)
+        if lines and len(lines) <= max_lines and len(lines) * size * 1.15 <= max_h:
+            return f, lines
+        size -= 2
+    size = MIN_WRAP_SIZE
+    while size > 14 and max_lines * size * 1.15 > max_h:
+        size -= 2
+    f = ImageFont.truetype(FONT_PATH, size)
+    lines = _wrap_lines(d, text, f, max_w, break_words=True) or [text]
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        last = lines[-1]
+        while last and d.textlength(last + "…", font=f) > max_w:
+            last = last[:-1]
+        lines[-1] = last.rstrip() + "…"
+    return f, lines
 
 
 def _fit(d: ImageDraw.ImageDraw, text: str, size: int, max_w: int) -> ImageFont.FreeTypeFont:
@@ -244,7 +302,8 @@ def render_icon(btn: Button) -> bytes:
 
     if btn.image is not None:
         return btn.image
-    btn = replace(btn, header=btn.header if btn.raw_header else tr(btn.header), title=tr(btn.title), sub=tr(btn.sub),
+    btn = replace(btn, header=btn.header if btn.raw_header else tr(btn.header),
+                  title=btn.title if btn.raw_title else tr(btn.title), sub=tr(btn.sub),
                   bars=[(tr(b[0]), *b[1:3], *(tr(x) for x in b[3:])) for b in btn.bars] if btn.bars else None)
     img = Image.new("RGB", (ICON, ICON), btn.bg)
     d = ImageDraw.Draw(img)
@@ -255,6 +314,18 @@ def render_icon(btn: Button) -> bytes:
         d.rounded_rectangle((2, 2, ICON - 3, ICON - 3), 18, outline=btn.border, width=5)
     if btn.bars:
         _render_bars(d, btn)
+        buf = io.BytesIO()
+        img.save(buf, "PNG")
+        return buf.getvalue()
+    if btn.wrap_title:  # 이름이 주인공인 칸: 위쪽 큰 글씨 1~2줄 + 아래 작은 상태 줄
+        font, lines = _wrap_fit(d, btn.title, ICON - 20, 122)
+        line_h = font.size * 1.15
+        y = 74 - line_h * (len(lines) - 1) / 2
+        for i, line in enumerate(lines):
+            d.text((ICON / 2, y + i * line_h), line, font=font, fill=btn.fg, anchor="mm")
+        if btn.sub:
+            col = btn.header_fg or ("#a9b1d6" if btn.fg == "#ffffff" else btn.fg)
+            d.text((ICON / 2, 158), btn.sub, font=_fit(d, btn.sub, 30, ICON - 22), fill=col, anchor="mm")
         buf = io.BytesIO()
         img.save(buf, "PNG")
         return buf.getvalue()

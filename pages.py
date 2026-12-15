@@ -43,6 +43,7 @@ class LLM:
     login: bool = False  # 로그인이 풀려 한도를 못 읽는 상태 (칸을 길게 누르면 로그인 창)
     bars: list[tuple] | None = None
     week_note: str = ""
+    week_label: str = "주간"  # 두 번째 창 이름 (Codex 회사 요금제는 "월간")
 
     def binding(self) -> Limit | None:
         """더 빡빡한(남은 게 적은) 창."""
@@ -143,6 +144,15 @@ def pct(x: float | None) -> str:
     return "-" if x is None else f"{x * 100:.0f}%"
 
 
+def used(remaining: float | None) -> float | None:
+    """화면 표시용: 남은 비율 → 쓴 비율 (Claude Code 상태줄, /usage 와 같은 기준). 계산은 계속 남은 비율로 한다."""
+    return None if remaining is None else 1 - remaining
+
+
+def used_pct(remaining: float | None) -> str:
+    return "-" if remaining is None else f"{pct(used(remaining))} 사용"
+
+
 # ---------- 공통 ----------
 def nav(page: int, total: int, brightness: int, middle: tuple[str, str] | None = None) -> dict[int, Button]:
     """middle: (제목, 아래 줄) 로 가운데 버튼 문구를 바꿀 수 있다 (예: 히트맵 보기 전환)."""
@@ -173,10 +183,10 @@ def llm_tile(m: LLM, now: datetime | None = None) -> Button:
     if bars is None:
         five = m.five.remaining if m.five else None
         week = m.week.remaining if m.week else None
-        bars = [("5H", five, color_for(five)), ("주간", week, color_for(week))]
+        bars = [("5H", used(five), color_for(five)), (m.week_label, used(week), color_for(week))]
     return Button(
         header=m.name,
-        title="" if m.bars is not None else pct(b.remaining if b else None),
+        title="" if m.bars is not None else used_pct(b.remaining if b else None),
         bg=WARN_TINT[warn] if warn else BG,
         accent=warn or m.color,
         bars=bars,
@@ -193,7 +203,7 @@ def page_summary(llms: list[LLM], studio: StudioState, now: datetime, blink_on: 
     ranked = sorted((m for m in llms if m.binding()), key=lambda m: m.binding().remaining, reverse=True)
     if ranked:
         best = ranked[0]
-        p[3] = Button(header="지금 쓰기 좋은", title=best.name.split()[0], sub=f"여유 {pct(best.binding().remaining)}",
+        p[3] = Button(header="지금 쓰기 좋은", title=best.name.split()[0], sub=used_pct(best.binding().remaining),
                       bg=BG, accent=best.color)
     else:
         p[3] = Button(bg=BG)
@@ -262,7 +272,7 @@ def page_grid(llms: list[LLM], now: datetime, credits: list[tuple[str, str, dict
         if col in p:
             continue
         m = llms[col] if col < len(llms) else None
-        for row, attr, label in ((0, "five", "5H"), (1, "week", "주간")):
+        for row, attr, label in ((0, "five", "5H"), (1, "week", m.week_label if m else "주간")):
             idx = row * 5 + col
             if m is None:
                 p[idx] = Button(bg=BG)
@@ -277,9 +287,9 @@ def page_grid(llms: list[LLM], now: datetime, credits: list[tuple[str, str, dict
                 sub = forecast_text(fc) if fc else f"리셋 {until(lim.reset, now)}"
                 if attr == "week" and m.week_note:
                     sub = f"{m.week_note} · {sub}"
-                p[idx] = warn_fill(Button(header=f"{m.name.split()[0]} {label}", title=pct(lim.remaining),
+                p[idx] = warn_fill(Button(header=f"{m.name.split()[0]} {label}", title=used_pct(lim.remaining),
                                           sub=sub, bg=BG,
-                                          accent=m.color, ratio=lim.remaining), fc)
+                                          accent=m.color, ratio=used(lim.remaining)), fc)
                 p[idx].accent = m.color
     return p
 
@@ -297,8 +307,23 @@ def _alert_tile(header: str, title: str, sub: str, color: str, blink_on: bool, t
     return Button(header=header, raw_header=raw, title=title, sub=sub, bg=theme["bg"], accent=color, border=color)
 
 
+def _name_first() -> bool:
+    """키가 작은 기기(Elgato 72px)는 작업 이름을 크게, 상태는 아래 작은 줄로."""
+    try:
+        from config import CFG
+
+        return str((CFG.get("device") or {}).get("driver") or "").lower() == "elgato"
+    except Exception:
+        return False
+
+
+NAME_FIRST = _name_first()
+
+
 def studio_tile(w: Workspace, blink_on: bool, header: str | None = None, theme: dict = STUDIO_THEME) -> Button:
     """스튜디오 한 칸: 알림(결정/완료) 깜빡임 + 실행 중 에이전트 수."""
+    if NAME_FIRST and header is None:
+        return _studio_tile_name_first(w, blink_on, theme)
     raw = header is None  # 스튜디오 이름(사용자 데이터)은 번역하지 않음
     header = header or w.name.replace(" · 스튜디오", "")
     # 아래 줄: 에이전트 종류별 개수(C=Claude, X=Codex, A=agy) + 지금 실행 중인 수
@@ -312,6 +337,26 @@ def studio_tile(w: Workspace, blink_on: bool, header: str | None = None, theme: 
         return Button(header=header, raw_header=raw, title=f"작업 {w.working}", sub=running, bg=theme["bg"], accent=theme["accent"],
                       border=theme["accent"])
     return Button(header=header, raw_header=raw, title="대기", sub=running, bg=theme["bg"], accent=theme["idle"])
+
+
+def _studio_tile_name_first(w: Workspace, blink_on: bool, theme: dict) -> Button:
+    """작업 이름이 큰 글씨(최대 두 줄), 아래 줄은 상태와 에이전트 종류. 알림은 색과 깜빡임으로."""
+    name = w.name.replace(" · 스튜디오", "")
+    mix = " ".join(f"{k}{v}" for k, v in sorted(w.agents.items()))
+    if w.attention:
+        state, color = f"결정 {w.attention}", YELLOW
+    elif w.done:
+        state, color = f"완료 {w.done}", GREEN
+    elif w.working:
+        state, color = f"작업 {w.working}", theme["accent"]
+    else:
+        state, color = "대기", theme["idle"]
+    sub = f"{state} · {mix}" if mix else state
+    if (w.attention or w.done) and blink_on:  # 깜빡임: 칸 전체를 알림색으로
+        return Button(title=name, raw_title=True, wrap_title=True, sub=sub, bg=color, fg="#16161e", header_fg="#16161e")
+    alert = bool(w.attention or w.done or w.working)
+    return Button(title=name, raw_title=True, wrap_title=True, sub=sub, bg=theme["bg"],
+                  fg="#ffffff" if alert else "#c0caf5", header_fg=color, border=color if alert else None)
 
 
 APP_LABEL = {"claude-code": "Claude", "codex": "Codex", "antigravity": "AGY"}
@@ -345,7 +390,20 @@ def pane_tile(tower: Workspace, m: Member, name: str, kinds: list, blink_on: boo
     return Button(header=header, raw_header=True, title="대기", sub=sub, bg=th["bg"], accent=th["idle"])
 
 
-def page_studio(studio: StudioState, blink_on: bool, row: list[Workspace], meta: TowerMeta | None = None) -> dict[int, Button]:
+def fav_tile(f, blink_on: bool) -> Button:
+    """업무 처리대 즐겨찾기 에이전트 한 칸(보라 바탕 = 고정 자리). 이름 크게, 아래 줄 ★ 상태."""
+    state, color = {"attention": ("결정", YELLOW), "done": ("완료", GREEN), "working": ("작업 중", TOWER_THEME["accent"]),
+                    "idle": ("대기", TOWER_THEME["idle"])}[f.kind]
+    sub = f"★ {state}"
+    if f.kind in ("attention", "done") and blink_on:
+        return Button(title=f.title, raw_title=True, wrap_title=True, sub=sub, bg=color, fg="#16161e", header_fg="#16161e")
+    alert = f.kind != "idle"
+    return Button(title=f.title, raw_title=True, wrap_title=True, sub=sub, bg=TOWER_THEME["bg"],
+                  fg="#ffffff", header_fg=color, border=color if alert else None)
+
+
+def page_studio(studio: StudioState, blink_on: bool, row: list[Workspace], meta: TowerMeta | None = None,
+                favs: list | None = None) -> dict[int, Button]:
     """작업 현황.
 
     윗줄  : 총괄 스튜디오(보라) — 리드 탭 pane 4칸(이름 + 하위 에이전트) + 나머지 탭을 묶은 '기타 총괄' 1칸
@@ -353,6 +411,13 @@ def page_studio(studio: StudioState, blink_on: bool, row: list[Workspace], meta:
     결정 필요(노랑)·완료 알림(초록)은 blink_on 일 때 반전되어 깜빡인다.
     """
     p: dict[int, Button] = {i: Button(bg=BG) for i in range(10)}
+    favs = (favs or [])[:10]
+    for i, f in enumerate(favs):  # 업무 처리대 즐겨찾기: 앞자리에 즐겨찾기한 순서대로 고정
+        p[i] = fav_tile(f, blink_on)
+    if favs:
+        for i, w in enumerate(row[: 10 - len(favs)]):
+            p[len(favs) + i] = studio_tile(w, blink_on)
+        return p
     if not studio.online:
         p[0] = Button(header="스튜디오", title="OFF", sub="연결 안 됨·미설정", bg=BG, accent=RED)
         return p
