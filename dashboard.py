@@ -728,6 +728,7 @@ class Dashboard:
             self.scene_kind = self.saver_cfg
         ambient.start(self.SCENES.get(self.scene_kind, self.SCENES["aqua"])[1])
         self.saver_from = self.page if saver else None
+        print(f"{datetime.now():%H:%M:%S} aquarium on ({'screensaver' if saver else 'manual'}, {self.scene_kind})", flush=True)
         self.page = AQUA_PAGE
         self.aqua_entered = time.time()
         if not (self.aqua_thread and self.aqua_thread.is_alive()):
@@ -743,6 +744,7 @@ class Dashboard:
         else:
             self.page, self.home_pick = HOME_PAGE, True
         self.saver_from = None
+        print(f"{datetime.now():%H:%M:%S} aquarium off", flush=True)
         self.render()
 
     def aqua_loop(self) -> None:
@@ -818,7 +820,10 @@ class Dashboard:
 
     def studio_row(self) -> list[Workspace]:
         """가운데 줄 5칸: 결정 > 완료 > 작업 중 > 창 순서. 최근 누른 뒤 30초 동안은 위치 고정."""
-        others = [w for w in self.studio.workspaces if w.name != TOWER_SPACE]
+        # 업무 처리대 즐겨찾기로 이미 앞자리에 나온 에이전트만 있는 스페이스는 숨긴다 (같은 에이전트가 두 칸에 나오지 않게)
+        fav_terms = {f.terminal for f in self.favs}
+        others = [w for w in self.studio.workspaces if w.name != TOWER_SPACE
+                  and not (fav_terms and w.members and all(m.term in fav_terms for m in w.members))]
         size = 5 if any(w.name == TOWER_SPACE for w in self.studio.workspaces) else 10 - len(self.favs)
         if time.time() < self.row_lock_until and self.row_names:
             by_name = {w.name: w for w in others}

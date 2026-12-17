@@ -15,6 +15,13 @@ from i18n import t
 from .base import Button, ButtonCache, InputEvent, hw_to_logical, logical_to_hw, render_icon, split_wide_png
 
 RECONNECT_POLL_SEC = 2.0
+SLOW_WRITE_SEC = 1.0  # 이보다 오래 걸린 키 이미지 쓰기는 로그에 남긴다 (장치가 멈추는 때를 찾으려고)
+
+
+def _log(msg: str) -> None:
+    from datetime import datetime
+
+    print(f"{datetime.now():%H:%M:%S} elgato: {msg}", flush=True)
 
 
 def _device_manager():
@@ -172,6 +179,7 @@ class ElgatoDeck:
                     if self.reconnect and not self._disconnecting and self._open():
                         on_connect = self.on_connect
                 elif not self._is_connected(dev):
+                    _log("device looks disconnected, closing to reopen")
                     self._drop()
                     dropped = dev
             if dropped is not None:
@@ -231,11 +239,21 @@ class ElgatoDeck:
         }
 
     def _send_images(self, dev, images: dict[int, bytes]) -> None:
+        import time
+
         rows, cols = dev.key_layout()
         for slot, payload in images.items():
             hw_key = logical_to_hw(slot, cols, rows)
             if hw_key is not None and self._cache.changed(slot, payload):
-                dev.set_key_image(hw_key, payload)
+                t0 = time.monotonic()
+                try:
+                    dev.set_key_image(hw_key, payload)
+                except Exception as e:
+                    _log(f"key {slot} write failed after {time.monotonic() - t0:.1f}s: {type(e).__name__} {e}")
+                    raise
+                took = time.monotonic() - t0
+                if took > SLOW_WRITE_SEC:
+                    _log(f"key {slot} write took {took:.1f}s")
 
     def set_buttons(self, buttons: dict[int, Button], partial: bool = False,
                     small_png: bytes | None = None) -> None:
