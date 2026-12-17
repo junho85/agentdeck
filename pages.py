@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+import favorites
 from d200 import Button
 from machines import MachineStat, Volume, external_drives
 from remote_herdr import TOWER_SPACE, Member, StudioState, TowerMeta, Workspace, child_kinds, tower_split
@@ -412,11 +413,9 @@ def page_studio(studio: StudioState, blink_on: bool, row: list[Workspace], meta:
     """
     p: dict[int, Button] = {i: Button(bg=BG) for i in range(10)}
     favs = (favs or [])[:10]
-    for i, f in enumerate(favs):  # 업무 처리대 즐겨찾기: 앞자리에 즐겨찾기한 순서대로 고정
-        p[i] = fav_tile(f, blink_on)
-    if favs:
-        for i, w in enumerate(row[: 10 - len(favs)]):
-            p[len(favs) + i] = studio_tile(w, blink_on)
+    if favs:  # 업무 처리대 즐겨찾기: 업무 처리대에서 정한 칸에, 남은 칸은 스페이스
+        for i, (kind, x) in favorites.slots(favs, row).items():
+            p[i] = fav_tile(x, blink_on) if kind == "fav" else studio_tile(x, blink_on)
         return p
     if not studio.online:
         p[0] = Button(header="스튜디오", title="OFF", sub="연결 안 됨·미설정", bg=BG, accent=RED)

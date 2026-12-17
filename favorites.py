@@ -1,7 +1,9 @@
 """업무 처리대(work-desk, http://127.0.0.1:8765)에서 즐겨찾기한 에이전트.
 
-work-desk 가 이미 계산한 에이전트 목록(/api/state 의 agents.list)에서 fav 인 것만 업무 처리대에서 정한 순서(fav_order, 없으면 즐겨찾기한 시각 fav_at)로 돌려준다.
-작업 현황(3페이지) 앞자리에 이 순서대로 고정해 둔다. 이 맥의 로컬 서버만 읽고, 아무것도 바꾸지 않는다.
+work-desk 가 이미 계산한 에이전트 목록(/api/state 의 agents.list)에서 fav 인 것만 돌려준다.
+업무 처리대가 칸(fav_pos, 0~9: 위 두 줄 왼쪽 위부터)을 정해 주면 작업 현황(3페이지)의 그 칸에 놓는다.
+fav_pos 가 없는 예전 서버면 정한 순서(fav_order, 없으면 즐겨찾기한 시각 fav_at)대로 앞자리부터 채운다.
+빈 칸은 스페이스로 채운다(slots()). 이 맥의 로컬 서버만 읽고, 아무것도 바꾸지 않는다.
 서버가 꺼져 있으면 마지막으로 받은 목록을 그대로 쓴다.
 """
 
@@ -24,6 +26,7 @@ class Fav:
     app: str
     state: str  # working / blocked / done / idle …
     unseen: int
+    pos: int = -1  # 작업 현황 페이지의 칸(0~9)
 
     @property
     def kind(self) -> str:
@@ -46,12 +49,29 @@ def load(timeout: float = 3.0) -> list[Fav]:
         with urllib.request.urlopen(URL, timeout=timeout) as r:
             d = json.loads(r.read())
         agents = (d.get("agents") or {}).get("list") or []
-        # 업무 처리대에서 정한 순서(fav_order). 예전 서버처럼 없으면 즐겨찾기한 시각 순
-        favs = sorted((a for a in agents if a.get("fav")),
-                      key=lambda a: (a["fav_order"] if isinstance(a.get("fav_order"), int) and a["fav_order"] >= 0 else 10**9,
-                                     a.get("fav_at") or 0))
+        favs = [a for a in agents if a.get("fav")]
+        if any("fav_pos" in a for a in favs):  # 업무 처리대가 정한 칸
+            placed = sorted((a for a in favs if isinstance(a.get("fav_pos"), int) and 0 <= a["fav_pos"] < 10),
+                            key=lambda a: a["fav_pos"])
+            pos = [a["fav_pos"] for a in placed]
+        else:  # 예전 서버: 업무 처리대에서 정한 순서(fav_order), 없으면 즐겨찾기한 시각 순으로 앞자리부터
+            placed = sorted(favs, key=lambda a: (a["fav_order"] if isinstance(a.get("fav_order"), int) and a["fav_order"] >= 0 else 10**9,
+                                                 a.get("fav_at") or 0))[:MAX]
+            pos = list(range(len(placed)))
         _last = [Fav(str(a.get("terminal") or ""), str(a.get("title") or a.get("where") or "?"), str(a.get("app") or ""),
-                     str(a.get("state") or ""), int(a.get("unseen") or 0)) for a in favs[:MAX]]
+                     str(a.get("state") or ""), int(a.get("unseen") or 0), i) for a, i in zip(placed, pos)]
     except Exception:
         pass  # 서버가 꺼져 있거나 응답이 이상하면 마지막 목록 유지
     return _last
+
+
+def slots(favs: list[Fav], row: list, size: int = 10) -> dict[int, tuple[str, object]]:
+    """작업 현황의 칸 → ("fav", Fav) 또는 ("ws", 스페이스). 즐겨찾기는 제 칸에, 스페이스는 남은 칸을 앞에서부터."""
+    out: dict[int, tuple[str, object]] = {}
+    for f in favs:
+        if 0 <= f.pos < size and f.pos not in out:
+            out[f.pos] = ("fav", f)
+    free = [i for i in range(size) if i not in out]
+    for i, w in zip(free, row):
+        out[i] = ("ws", w)
+    return out

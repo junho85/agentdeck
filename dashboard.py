@@ -830,14 +830,12 @@ class Dashboard:
         return row
 
     def on_studio_press(self, idx: int) -> None:
-        if idx < len(self.favs):  # 업무 처리대 즐겨찾기: 그 터미널로 이동
-            self.pool.submit(focus_terminal, self.favs[idx].terminal)
-            return
-        idx -= len(self.favs)
-        if self.favs:
-            row = self.studio_row()
-            if idx < len(row):
-                self.focus_ws(row[idx])
+        if self.favs:  # 업무 처리대 즐겨찾기: 화면에 그린 것과 같은 칸 배치로 찾는다
+            kind, x = favorites.slots(self.favs, self.studio_row()).get(idx, (None, None))
+            if kind == "fav":
+                self.pool.submit(focus_terminal, x.terminal)
+            elif kind == "ws":
+                self.focus_ws(x)
             return
         tower = next((w for w in self.studio.workspaces if w.name == TOWER_SPACE), None)
         if not tower:  # 리드 스페이스 없음(훅 방식): 10칸 모두 프로젝트
